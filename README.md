@@ -6,11 +6,8 @@ drivers, desktop tweaks and firewall, from one menu (or one command).
 
 ## Requirements
 
-- Fedora 41 or newer (Workstation, Spins or Atomic desktops such as
-  Silverblue and Kinoite), Debian 12 or newer, or Arch Linux
+- Fedora 41 or newer, Debian 12 or newer, or Arch Linux
 - A normal user with `sudo` (do not run it as root)
-
-Ubuntu and its derivatives are not supported.
 
 ## Installation
 
