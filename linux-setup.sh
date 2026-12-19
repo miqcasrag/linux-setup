@@ -13,11 +13,11 @@
 #    minimize/maximize buttons
 #  - System: zram, SSD TRIM, Bluetooth, printing (CUPS), power profiles
 #  - Firewall: firewalld (Fedora) or ufw blocking all incoming (Debian, Arch)
-#  Fedora: Workstation/Spins (dnf5) and Atomic desktops (rpm-ostree).
-#  Debian: 12 (bookworm) or newer. Ubuntu and its derivatives are not supported.
+#  Requires Fedora 41+, Debian 12+ or Arch Linux.
 #
 #  Usage:  ./linux-setup.sh          interactive menu
 #          ./linux-setup.sh --all    run every step without the menu
+#          ./linux-setup.sh --help   this help
 #  Run as your normal user; sudo is requested when a step needs it.
 # =============================================================================
 set -uo pipefail
@@ -639,23 +639,15 @@ fedora_nvidia_secureboot() {
 
 fedora_driver_nvidia() {
     info "NVIDIA: proprietary driver (akmod)"
-    local gen def c pkg cuda
-    gen="$(nvidia_gen)"
-    case $gen in
-        legacy) def=2; echo "    Detected Maxwell/Pascal/Volta GPU → legacy 580xx driver recommended." ;;
-        kepler) warn "Kepler GPU (GTX 6xx/7xx) detected: not supported by current RPM Fusion drivers."
-                warn "Keeping the open-source nouveau driver."
+    local pkg cuda
+    # driver series from the GPU generation (NVIDIA 590+ dropped Maxwell/Pascal/Volta)
+    case "$(nvidia_gen)" in
+        legacy) pkg=akmod-nvidia-580xx; cuda=xorg-x11-drv-nvidia-580xx-cuda
+                echo "    Maxwell/Pascal/Volta GPU → legacy 580xx driver." ;;
+        kepler) warn "Kepler GPU (GTX 6xx/7xx): not supported by current RPM Fusion drivers."
                 return 0 ;;
-        *)      def=1 ;;
-    esac
-    echo "  1) Current driver        (Turing / GTX 16xx, RTX 20xx and newer)"
-    echo "  2) Legacy 580xx driver   (Maxwell, Pascal, Volta: GTX 9xx / 10xx)"
-    echo "  0) Skip"
-    if [[ $AUTO -eq 1 ]]; then c=$def; else read -rp "Choice [$def]: " c; c="${c:-$def}"; fi
-    case $c in
-        1) pkg=akmod-nvidia;       cuda=xorg-x11-drv-nvidia-cuda ;;
-        2) pkg=akmod-nvidia-580xx; cuda=xorg-x11-drv-nvidia-580xx-cuda ;;
-        *) warn "NVIDIA driver skipped"; return 0 ;;
+        *)      pkg=akmod-nvidia; cuda=xorg-x11-drv-nvidia-cuda
+                echo "    Current driver series." ;;
     esac
 
     if [[ $ATOMIC -eq 1 ]]; then
@@ -729,7 +721,7 @@ debian_update() {
 # Written to a temp file first: FILE is never left empty or half-written.
 rewrite_file() {
     local file=$1 tmp; shift
-    tmp="$(mktemp)"
+    tmp="$(mktemp)" || return 1
     if "$@" "$file" >"$tmp" && [[ -s $tmp ]]; then
         sudo cp "$tmp" "$file" && rm -f "$tmp" && return 0
     fi
@@ -934,7 +926,7 @@ ensure_aur_helper() {
     warn "This needs the AUR (community-maintained packages), through an AUR helper."
     confirm "Install the AUR helper 'yay'?" y || return 1
     pkg_install base-devel git >/dev/null || return 1
-    local tmp; tmp="$(mktemp -d)"
+    local tmp; tmp="$(mktemp -d)" || { fail "Could not create a temp folder"; return 1; }
     if git clone --depth 1 https://aur.archlinux.org/yay-bin.git "$tmp/yay-bin" >/dev/null 2>&1 \
        && (cd "$tmp/yay-bin" && makepkg -si --noconfirm >/dev/null); then
         ok "yay installed"
@@ -1142,7 +1134,7 @@ install_msfonts() {
         fi
     fi
 
-    local tmp f; tmp="$(mktemp -d)"
+    local tmp f; tmp="$(mktemp -d)" || { fail "Could not create a temp folder"; return 1; }
     for f in "${MSFONTS[@]}"; do
         echo "    downloading $f.exe"
         if ! curl -fsSL --retry 3 -o "$tmp/$f.exe" "https://downloads.sourceforge.net/corefonts/$f.exe"; then
@@ -1202,7 +1194,7 @@ install_adw_gtk3_release() {
     url="$(curl -fsSL https://api.github.com/repos/lassekongo83/adw-gtk3/releases/latest 2>/dev/null \
            | grep -oE '"browser_download_url": *"[^"]+\.tar\.xz"' | head -n1 | cut -d'"' -f4)"
     [[ -n $url ]] || return 1
-    tmp="$(mktemp -d)"
+    tmp="$(mktemp -d)" || return 1
     if curl -fsSL -o "$tmp/adw.tar.xz" "$url" && tar -xJf "$tmp/adw.tar.xz" -C "$tmp" \
        && [[ -d $tmp/adw-gtk3-dark ]]; then
         sudo mkdir -p /usr/local/share/themes
