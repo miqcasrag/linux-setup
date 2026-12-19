@@ -11,6 +11,7 @@
 #  - Video drivers / hardware acceleration (Intel, AMD, NVIDIA)
 #  - Desktop: Microsoft core fonts, GNOME Tweaks, Extension Manager, dark theme,
 #    minimize/maximize buttons
+#  - System: zram, SSD TRIM, Bluetooth, printing (CUPS), power profiles
 #  - Firewall: firewalld (Fedora) or ufw blocking all incoming (Debian, Arch)
 #  Fedora: Workstation/Spins (dnf5) and Atomic desktops (rpm-ostree).
 #  Debian: 12 (bookworm) or newer. Ubuntu and its derivatives are not supported.
@@ -245,17 +246,127 @@ enroll_mok() {
     sudo mokutil --import "$key"
 }
 
+# ---------- NVIDIA: proprietary or open-source driver ------------------------
+# Asks which driver to use and marks the recommended one for this GPU.
+#   Proprietary: best performance and full gaming support (CUDA, DLSS, NVENC).
+#   Open source: nouveau + NVK (Mesa's Vulkan driver), nothing extra from
+#   NVIDIA; fine on recent GPUs for desktop use, slower in games.
+# Result in NV_CHOICE: proprietary | open | skip
+NV_CHOICE=""
+
+nvidia_in_use() {   # which kernel driver drives the card right now
+    if   lsmod 2>/dev/null | grep -q '^nvidia '; then echo proprietary
+    elif lsmod 2>/dev/null | grep -q '^nouveau '; then echo open
+    else echo none; fi
+}
+
+nvidia_choose() {
+    local gen name supported=1 why="" def c
+    gen="$(nvidia_gen)"
+    name="$(gpu_list | grep '\[10de:' | head -n1 | sed -E 's/^.*\[([^]]+)\] \[10de:.*$/\1/')"
+    case $gen in
+        kepler) supported=0; why="Kepler GPUs (GTX 6xx/7xx) no longer get a packaged proprietary driver" ;;
+        blackwell)
+            if [[ $DISTRO == debian ]]; then
+                supported=0; why="Debian's repositories have no proprietary driver for RTX 50xx yet"
+            fi ;;
+    esac
+
+    echo
+    info "NVIDIA GPU: ${name:-unknown}"
+    case "$(nvidia_in_use)" in
+        proprietary) echo "    Currently using: proprietary driver" ;;
+        open)        echo "    Currently using: open-source driver (nouveau)" ;;
+    esac
+    if [[ $supported -eq 1 ]]; then
+        def=1
+        echo "  1) Proprietary driver    Best performance, full gaming support (Recommended)"
+        echo "  2) Open-source driver    nouveau + NVK Vulkan; good for desktop, slower in games"
+    else
+        def=2
+        warn "$why."
+        echo "  2) Open-source driver    nouveau + NVK Vulkan (Recommended: the only option)"
+    fi
+    echo "  0) Skip"
+    if [[ $AUTO -eq 1 ]]; then c=$def; else read -rp "Choice [$def]: " c; c="${c:-$def}"; fi
+    case $c in
+        1) if [[ $supported -eq 1 ]]; then NV_CHOICE=proprietary; else NV_CHOICE=open; fi ;;
+        2) NV_CHOICE=open ;;
+        *) NV_CHOICE=skip ;;
+    esac
+}
+
+# Open-source NVIDIA: nouveau is in the kernel; add Mesa's Vulkan driver (NVK)
+nvidia_open_driver() {
+    info "NVIDIA: open-source driver (nouveau + NVK)"
+    local -a p
+    case $DISTRO in
+        fedora) p=(mesa-vulkan-drivers) ;;
+        debian) p=(mesa-vulkan-drivers) ;;
+        arch)   p=(vulkan-nouveau); multilib_on && p+=(lib32-vulkan-nouveau) ;;
+    esac
+    if [[ $DISTRO == fedora && $ATOMIC -eq 1 ]]; then
+        ok "Mesa (nouveau + NVK) is part of the system image"
+    else
+        pkg_install_some "${p[@]}" >/dev/null || { fail "NVK Vulkan driver"; return 1; }
+        ok "Open-source driver ready (nouveau + NVK)"
+    fi
+    if [[ $(nvidia_in_use) == proprietary ]]; then
+        warn "The proprietary driver is still installed and in use."
+        warn "To switch, uninstall it with your package manager and reboot."
+    fi
+}
+
+# Shared step for the three distributions: ask, then run the right installer
+nvidia_step() {   # nvidia_step <distro-proprietary-function>
+    nvidia_choose
+    case $NV_CHOICE in
+        proprietary) "$1" ;;
+        open)        nvidia_open_driver ;;
+        *)           warn "NVIDIA driver skipped" ;;
+    esac
+}
+
 # =============================================================================
 #  FEDORA
 # =============================================================================
-rpmfusion_on() { [[ -f /etc/yum.repos.d/rpmfusion-free.repo && -f /etc/yum.repos.d/rpmfusion-nonfree.repo ]]; }
+# Repo files: /etc/yum.repos.d up to Fedora 44; Fedora 45 packages them in
+# /usr/share/dnf5/repos.d (RPM Fusion's release package included).
+REPO_DIRS=(/etc/yum.repos.d /usr/share/dnf5/repos.d /etc/distro.repos.d)
+repo_file() {   # repo_file name.repo → path of the first match
+    local d
+    for d in "${REPO_DIRS[@]}"; do [[ -f $d/$1 ]] && { echo "$d/$1"; return 0; }; done
+    return 1
+}
+rpmfusion_on() { repo_file rpmfusion-free.repo >/dev/null && repo_file rpmfusion-nonfree.repo >/dev/null; }
 ffmpeg_full()  { is_installed ffmpeg && ! is_installed ffmpeg-free; }
 
-# Enable a section in a .repo file (works without dnf config-manager)
-repo_enable() {   # repo_enable file section
-    local file=$1 section=$2
-    [[ -f $file ]] || return 1
-    sudo sed -i "/^\[$section\]/,/^\[/ s/^enabled=.*/enabled=1/" "$file"
+# Cisco OpenH264 repository (H.264 for Firefox and GStreamer).
+# Already enabled on recent installs; otherwise: dnf config-manager on dnf
+# systems, or the editable repo file in /etc on Atomic.
+openh264_on() {
+    local f; f="$(repo_file fedora-cisco-openh264.repo)" || return 1
+    awk '/^\[fedora-cisco-openh264\]/{s=1; next} /^\[/{s=0} s && /^enabled *= *1/{e=1} END{exit !e}' "$f" \
+        || grep -qs '^enabled *= *1' /etc/dnf/repos.override.d/*.repo
+}
+
+fedora_openh264() {
+    info "Enabling Cisco OpenH264 repository"
+    if openh264_on; then ok "OpenH264 repo already enabled"; return 0; fi
+    local f; f="$(repo_file fedora-cisco-openh264.repo)" || { warn "OpenH264 repo not found"; return 0; }
+    if [[ $ATOMIC -eq 0 ]]; then
+        is_installed dnf5-plugins || sudo dnf install -y dnf5-plugins >/dev/null
+        if sudo dnf config-manager setopt fedora-cisco-openh264.enabled=1 >/dev/null; then
+            ok "OpenH264 repo enabled"
+        else
+            warn "Could not enable the OpenH264 repo"
+        fi
+    elif [[ $f == /etc/* ]]; then
+        sudo sed -i '/^\[fedora-cisco-openh264\]/,/^\[/ s/^enabled *=.*/enabled=1/' "$f" \
+            && ok "OpenH264 repo enabled"
+    else
+        warn "OpenH264 repo is disabled in the system image; it cannot be changed here."
+    fi
 }
 
 # On Atomic every change goes to a new deployment, applied on the next reboot.
@@ -382,12 +493,7 @@ fedora_rpmfusion() {
             && ok "AppStream data installed"
     fi
 
-    info "Enabling Cisco OpenH264 repository"
-    if repo_enable /etc/yum.repos.d/fedora-cisco-openh264.repo fedora-cisco-openh264; then
-        ok "OpenH264 repo enabled"
-    else
-        warn "OpenH264 repo file not found"
-    fi
+    fedora_openh264
 }
 
 # Move every Flatpak installed from Fedora's own remotes to Flathub, then
@@ -592,9 +698,7 @@ fedora_drivers() {
     pkg_install libva-utils >/dev/null
     if has_intel; then fedora_driver_intel || fail "Intel media driver"; fi
     if has_amd;   then fedora_driver_amd   || fail "AMD freeworld drivers"; fi
-    if has_nvidia && confirm "Install the proprietary NVIDIA driver?" y; then
-        fedora_driver_nvidia
-    fi
+    if has_nvidia; then nvidia_step fedora_driver_nvidia; fi
 }
 
 # =============================================================================
@@ -763,8 +867,8 @@ debian_32bit_graphics() {
     fi
 
     local -a p=()
-    # Mesa (Intel / AMD, and the fallback on hybrid laptops)
-    if has_intel || has_amd; then
+    # Mesa: Intel / AMD, and NVIDIA cards still on the open nouveau driver
+    if has_intel || has_amd || ! is_installed nvidia-driver; then
         p+=(libgl1-mesa-dri:i386 libglx-mesa0:i386 mesa-vulkan-drivers:i386)
     fi
     # NVIDIA proprietary driver, only if it is installed
@@ -782,9 +886,7 @@ debian_drivers() {
     pkg_install_some vainfo >/dev/null
     if has_intel; then debian_driver_intel || fail "Intel media driver"; fi
     if has_amd;   then debian_driver_amd   || fail "AMD drivers"; fi
-    if has_nvidia && confirm "Install the proprietary NVIDIA driver?" y; then
-        debian_driver_nvidia
-    fi
+    if has_nvidia; then nvidia_step debian_driver_nvidia; fi
     if confirm "Install 32-bit graphics libraries (needed by Steam, Wine and Proton)?" y; then
         debian_32bit_graphics
     fi
@@ -920,12 +1022,13 @@ arch_driver_nvidia() {
 }
 
 arch_drivers() {
+    if ! multilib_on && confirm "Enable multilib for 32-bit graphics libraries (Steam, Wine, Proton)?" y; then
+        arch_multilib
+    fi
     pkg_install_some libva-utils >/dev/null
     if has_intel; then arch_driver_intel || fail "Intel drivers"; fi
     if has_amd;   then arch_driver_amd   || fail "AMD drivers"; fi
-    if has_nvidia && confirm "Install the proprietary NVIDIA driver?" y; then
-        arch_driver_nvidia
-    fi
+    if has_nvidia; then nvidia_step arch_driver_nvidia; fi
 }
 
 # =============================================================================
@@ -1226,10 +1329,174 @@ desktop_menu() {
     done
 }
 
+# ---------- system -----------------------------------------------------------
+# Things Fedora ships ready and Debian / Arch don't: zram swap, weekly SSD
+# TRIM, Bluetooth, printing (CUPS) and power profiles. Each step checks first
+# and does nothing if it is already working.
+
+# --- zram: compressed swap in RAM (same size rule as Fedora: RAM, max 8 GB)
+zram_on() { swapon --show=NAME --noheadings 2>/dev/null | grep -q zram; }
+
+setup_zram() {
+    info "zram (compressed swap in RAM)"
+    if zram_on; then ok "zram already active"; return 0; fi
+    local pkg
+    case $DISTRO in
+        fedora) pkg=zram-generator-defaults ;;
+        debian) pkg=systemd-zram-generator ;;
+        arch)   pkg=zram-generator ;;
+    esac
+    if [[ $DISTRO == debian ]] && is_installed zram-tools; then
+        warn "zram-tools is installed and manages zram (zramswap): not adding a second setup."
+        return 0
+    fi
+    if [[ $ATOMIC -eq 0 ]]; then
+        pkg_install "$pkg" >/dev/null || { fail "Could not install $pkg"; return 1; }
+    fi
+    if [[ ! -f /etc/systemd/zram-generator.conf && ! -f /usr/lib/systemd/zram-generator.conf ]]; then
+        printf '[zram0]\nzram-size = min(ram, 8192)\ncompression-algorithm = zstd\n' \
+            | sudo tee /etc/systemd/zram-generator.conf >/dev/null
+    fi
+    sudo systemctl daemon-reload
+    sudo systemctl start systemd-zram-setup@zram0.service 2>/dev/null
+    if zram_on; then ok "zram active ($(swapon --show=SIZE --noheadings 2>/dev/null | head -n1 | tr -d ' '))"
+    else ok "zram configured (active after reboot)"; REBOOT_NEEDED=1; fi
+}
+
+# --- SSD TRIM, once a week
+trim_on() { systemctl is-enabled --quiet fstrim.timer 2>/dev/null; }
+
+setup_trim() {
+    info "SSD TRIM (weekly)"
+    if trim_on; then ok "fstrim.timer already enabled"; return 0; fi
+    sudo systemctl enable --now fstrim.timer >/dev/null 2>&1 || { fail "Could not enable fstrim.timer"; return 1; }
+    ok "fstrim.timer enabled"
+}
+
+# --- Bluetooth
+bt_adapter() { compgen -G "/sys/class/bluetooth/hci*" >/dev/null; }
+bt_on()      { systemctl is-active --quiet bluetooth 2>/dev/null; }
+
+setup_bluetooth() {
+    info "Bluetooth"
+    if bt_on; then ok "Bluetooth already active"; return 0; fi
+    if ! bt_adapter; then warn "No Bluetooth adapter found: skipped."; return 0; fi
+    local -a p=(bluez)
+    [[ $DISTRO == arch ]] && p+=(bluez-utils)
+    if [[ $ATOMIC -eq 0 ]]; then
+        pkg_install "${p[@]}" >/dev/null || { fail "Could not install Bluetooth packages"; return 1; }
+    fi
+    sudo systemctl enable --now bluetooth >/dev/null 2>&1 || { fail "Could not start Bluetooth"; return 1; }
+    ok "Bluetooth active"
+}
+
+# --- Printing: CUPS, plus Avahi so network printers are found automatically
+cups_on() { systemctl is-active --quiet cups 2>/dev/null || systemctl is-active --quiet cups.socket 2>/dev/null; }
+
+setup_printing() {
+    info "Printing (CUPS)"
+    if cups_on; then ok "Printing already active"; return 0; fi
+    local -a p=(cups)
+    [[ $DISTRO == arch ]] && p+=(avahi nss-mdns)
+    # printer settings panel on KDE (GNOME has it built in)
+    [[ ${XDG_CURRENT_DESKTOP:-} == *KDE* ]] && p+=(print-manager)
+    if [[ $ATOMIC -eq 0 ]]; then
+        pkg_install_some "${p[@]}" >/dev/null || { fail "Could not install CUPS"; return 1; }
+    fi
+    sudo systemctl enable --now cups >/dev/null 2>&1 || { fail "Could not start CUPS"; return 1; }
+    if [[ $DISTRO == arch ]]; then
+        sudo systemctl enable --now avahi-daemon >/dev/null 2>&1
+        # resolve printer.local names (Arch wiki: mdns_minimal before resolve/dns)
+        if ! grep -qE '^hosts:.*mdns' /etc/nsswitch.conf; then
+            sudo mkdir -p /var/backups/linux-setup
+            sudo cp -a /etc/nsswitch.conf "/var/backups/linux-setup/nsswitch.conf-$(date +%Y%m%d-%H%M%S)"
+            # shellcheck disable=SC2016  # awk program, not shell
+            rewrite_file /etc/nsswitch.conf awk '
+                /^hosts:/ && !done {
+                    if (sub(/ resolve/, " mdns_minimal [NOTFOUND=return] resolve")) done = 1
+                    else if (sub(/ dns/, " mdns_minimal [NOTFOUND=return] dns")) done = 1
+                }
+                { print }' || warn "Could not add mDNS to /etc/nsswitch.conf"
+        fi
+    fi
+    ok "Printing active (add printers from the system settings)"
+}
+
+# --- Power profiles: Power Saver / Balanced / Performance in the desktop.
+# Fedora 41+ ships tuned-ppd (a drop-in that conflicts with
+# power-profiles-daemon); Debian and Arch use power-profiles-daemon.
+ppd_service() { [[ $DISTRO == fedora ]] && echo tuned-ppd || echo power-profiles-daemon; }
+ppd_on() {
+    systemctl is-active --quiet tuned-ppd 2>/dev/null \
+        || systemctl is-active --quiet power-profiles-daemon 2>/dev/null
+}
+
+setup_power_profiles() {
+    info "Power profiles"
+    if ppd_on; then ok "Power profiles already available"; return 0; fi
+    if command -v tlp &>/dev/null; then
+        warn "TLP is installed and conflicts with power profiles: keeping TLP."
+        return 0
+    fi
+    local svc; svc="$(ppd_service)"
+    if [[ $ATOMIC -eq 0 ]]; then
+        pkg_install "$svc" >/dev/null || { fail "Could not install $svc"; return 1; }
+    fi
+    sudo systemctl enable --now "$svc" >/dev/null 2>&1 || { fail "Could not start $svc"; return 1; }
+    ok "Power profiles available (Power Saver / Balanced / Performance)"
+}
+
+# Full setup runs every system step (asking before each one)
+setup_system() {
+    confirm "Enable zram (compressed swap in RAM)?" y && setup_zram
+    confirm "Enable weekly SSD TRIM?" y && setup_trim
+    confirm "Enable Bluetooth?" y && setup_bluetooth
+    confirm "Enable printing (CUPS)?" y && setup_printing
+    confirm "Enable power profiles?" y && setup_power_profiles
+    return 0
+}
+
+system_menu() {
+    local opt
+    while true; do
+        clear
+        show_header
+        echo "${BOLD}${DISTRO_NAME} Setup › System${RESET}"
+        echo
+        status_line "zram"           zram_on
+        status_line "SSD TRIM"       trim_on
+        if bt_adapter; then status_line "Bluetooth" bt_on
+        else printf "  %-14s %s\n" "Bluetooth" "${DIM}no adapter${RESET}"; fi
+        status_line "Printing"       cups_on
+        status_line "Power profiles" ppd_on
+        echo
+        echo "  1) zram                  Compressed swap in RAM: smoother when memory runs low"
+        echo "  2) SSD TRIM              Weekly TRIM keeps SSDs fast"
+        echo "  3) Bluetooth             Controllers, headphones, mice"
+        echo "  4) Printing              CUPS, network printers found automatically"
+        echo "  5) Power profiles        Power Saver / Balanced / Performance"
+        echo
+        echo "  0) Back"
+        echo
+        read -rp "Option: " opt
+        echo
+        case $opt in
+            1) setup_zram; pause ;;
+            2) setup_trim; pause ;;
+            3) setup_bluetooth; pause ;;
+            4) setup_printing; pause ;;
+            5) setup_power_profiles; pause ;;
+            0|q|"") return 0 ;;
+            *) ;;
+        esac
+    done
+}
+
 # ---------- firewall ---------------------------------------------------------
 # Fedora: firewalld, which it ships and enables with its own desktop zone.
 # Debian / Arch: ufw, everything incoming blocked and outgoing allowed. Only
-# SSH (if the server is running) and KDE Connect (if installed) are opened.
+# SSH (if the server is running, on its real port) and KDE Connect / GSConnect
+# (if installed) are opened.
 # ufw's stock rules already let mDNS through, so printers are still found.
 firewall_on() {
     if [[ $DISTRO == fedora ]]; then
@@ -1237,6 +1504,11 @@ firewall_on() {
     else
         grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf && systemctl is-active --quiet ufw 2>/dev/null
     fi
+}
+
+gsconnect_installed() {   # GSConnect: the KDE Connect extension for GNOME
+    compgen -G "/usr/share/gnome-shell/extensions/gsconnect@*" >/dev/null \
+        || compgen -G "$HOME/.local/share/gnome-shell/extensions/gsconnect@*" >/dev/null
 }
 
 firewall_fedora() {
@@ -1264,11 +1536,16 @@ firewall_ufw() {
 
     # don't lock out remote access or break services already in use
     if systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null; then
-        sudo ufw allow 22/tcp >/dev/null && ok "SSH (port 22) allowed"
+        local port ports
+        # the port(s) sshd really listens on (not always 22)
+        ports="$(sudo sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -u)"
+        [[ -n $ports ]] || ports=22
+        for port in $ports; do sudo ufw allow "$port/tcp" >/dev/null; done
+        ok "SSH allowed (port $(echo "$ports" | paste -sd, -))"
     fi
-    if command -v kdeconnect-cli &>/dev/null; then
+    if command -v kdeconnect-cli &>/dev/null || gsconnect_installed; then
         sudo ufw allow 1714:1764/tcp >/dev/null && sudo ufw allow 1714:1764/udp >/dev/null \
-            && ok "KDE Connect allowed"
+            && ok "KDE Connect / GSConnect allowed"
     fi
 
     sudo ufw --force enable >/dev/null || { fail "Could not enable ufw"; return 1; }
@@ -1295,6 +1572,7 @@ run_all() {
             setup_drivers || fail "Video drivers"
         fi
         setup_desktop
+        setup_system
         setup_firewall
         update_system || fail "System update"
     elif [[ $DISTRO == fedora ]]; then
@@ -1304,6 +1582,7 @@ run_all() {
         setup_codecs  || fail "Codecs"
         setup_drivers || fail "Video drivers"
         setup_desktop
+        setup_system
         setup_firewall
     else
         # Debian/Arch: enable repositories first so the update covers them
@@ -1312,6 +1591,7 @@ run_all() {
         setup_codecs  || fail "Codecs"
         setup_drivers || fail "Video drivers"
         setup_desktop
+        setup_system
         setup_firewall
     fi
     finish
@@ -1453,7 +1733,8 @@ show_menu() {
     echo "  4) Codecs"
     echo "  5) Video drivers"
     echo "  6) Desktop"
-    echo "  7) Firewall"
+    echo "  7) System"
+    echo "  8) Firewall"
     echo
     echo "  0) Exit"
     echo
@@ -1472,7 +1753,8 @@ main_menu() {
             4) setup_codecs; pause ;;
             5) setup_drivers; pause ;;
             6) desktop_menu ;;
-            7) setup_firewall; pause ;;
+            7) system_menu ;;
+            8) setup_firewall; pause ;;
             0|q) [[ $REBOOT_NEEDED -eq 1 ]] && finish; exit 0 ;;
             *) ;;
         esac

@@ -58,13 +58,16 @@ Then choose **Full setup** to run everything, or each section on its own.
 ### 5. Video drivers
 - **Intel** — VA-API drivers for hardware video decoding.
 - **AMD** — Mesa with full hardware decoding (H.264 / H.265) and Vulkan.
-- **NVIDIA** — proprietary driver, picked from the GPU model:
+- **NVIDIA** — asks for the proprietary driver (recommended: best
+  performance and gaming support) or the open-source one (nouveau + NVK).
+  The proprietary driver is picked from the GPU model:
   - Turing (GTX 16xx, RTX 20xx) and newer: current driver.
   - Maxwell, Pascal and Volta (GTX 9xx, 10xx): legacy 580xx driver
     (from the AUR on Arch).
   - Older GPUs keep the open-source `nouveau` driver.
 - Secure Boot: signing key enrolled on Fedora and Debian.
-- Debian: 32-bit graphics libraries (`i386`) for Steam, Wine and Proton.
+- 32-bit graphics libraries for Steam, Wine and Proton (`i386` on Debian,
+  `multilib` on Arch).
 - Skipped in virtual machines.
 
 ### 6. Desktop
@@ -79,12 +82,23 @@ Then choose **Full setup** to run everything, or each section on its own.
 
 The GNOME options appear only on GNOME.
 
-### 7. Firewall
+### 7. System
+What Fedora ships ready and Debian or Arch may not. Each step checks first
+and changes nothing if it is already working.
+- **zram** — compressed swap in RAM (up to 8 GB, like Fedora).
+- **SSD TRIM** — weekly `fstrim.timer`.
+- **Bluetooth** — `bluez` and its service (only if there is an adapter).
+- **Printing** — CUPS, with network printers found automatically.
+- **Power profiles** — Power Saver / Balanced / Performance from the
+  desktop (`tuned-ppd` on Fedora, `power-profiles-daemon` on Debian and
+  Arch; skipped if TLP is installed).
+
+### 8. Firewall
 - **Fedora** — keeps `firewalld` with Fedora's default zone and makes
   sure it is running.
 - **Debian and Arch** — `ufw`: all incoming connections blocked, outgoing
-  allowed. SSH (when the server is running) and KDE Connect (when
-  installed) stay reachable.
+  allowed. SSH (when the server is running, on its configured port) and
+  KDE Connect or GSConnect (when installed) stay reachable.
 
 ## Notes
 
