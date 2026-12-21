@@ -175,7 +175,9 @@ pkg_install() {
     [[ $DISTRO != fedora ]] && { pkg_sync_once || return 1; }
     case $DISTRO in
         fedora)
-            if [[ $ATOMIC -eq 1 ]]; then
+            if [[ $ATOMIC -eq 1 && $ATOMIC_BATCH -eq 1 ]]; then
+                queue_add BATCH_INSTALL "$@"; REBOOT_NEEDED=1
+            elif [[ $ATOMIC -eq 1 ]]; then
                 sudo rpm-ostree install --idempotent --allow-inactive "$@" && REBOOT_NEEDED=1
             else
                 sudo dnf install -y --skip-unavailable "$@"
@@ -199,7 +201,18 @@ pkg_install_some() {
 # ---------- GPU detection ----------------------------------------------------
 # GPUs are matched by PCI vendor ID (text matching is unreliable: "Corporation"
 # and "compatible" both contain "ati").
-gpu_list()  { lspci -nn 2>/dev/null | grep -Ei 'vga compatible|3d controller|display controller'; }
+# lspci runs once per run (gpu_scan at start-up); the result is reused by every
+# check. Before the scan (or inside a subshell) it is simply computed.
+GPU_LIST=""
+GPU_SCANNED=0
+gpu_scan()  {
+    GPU_LIST="$(lspci -nn 2>/dev/null | grep -Ei 'vga compatible|3d controller|display controller')"
+    GPU_SCANNED=1
+}
+gpu_list()  {
+    [[ $GPU_SCANNED -eq 1 ]] || gpu_scan
+    [[ -n $GPU_LIST ]] && printf '%s\n' "$GPU_LIST"
+}
 has_intel() { gpu_list | grep -q '\[8086:'; }
 has_amd()   { gpu_list | grep -q '\[1002:'; }
 has_nvidia(){ gpu_list | grep -q '\[10de:'; }
@@ -381,6 +394,50 @@ newest_deployment() {   # text block of the newest deployment (pending or booted
     rpm-ostree status 2>/dev/null | awk '/^Deployments:/{f=1; next} f && /^$/{exit} f'
 }
 
+# Full setup on Atomic: every rpm-ostree change builds a whole new deployment
+# (30-90 s each). While ATOMIC_BATCH=1, packages to layer, base packages to
+# remove and kernel arguments are queued, then applied together by
+# atomic_flush. Menu actions run alone and apply their change right away.
+ATOMIC_BATCH=0
+BATCH_INSTALL=()
+BATCH_REMOVE=()
+BATCH_KARGS=()
+
+queue_add() {   # queue_add <array-name> items... (no duplicates)
+    local -n q=$1; shift
+    local x
+    for x in "$@"; do [[ " ${q[*]} " == *" $x "* ]] || q+=("$x"); done
+}
+
+layered() {     # wording for messages about layered packages
+    if [[ $ATOMIC_BATCH -eq 1 ]]; then echo "queued, applied at the end"; else echo "active after reboot"; fi
+}
+
+atomic_flush() {
+    [[ ${#BATCH_INSTALL[@]} -eq 0 && ${#BATCH_REMOVE[@]} -eq 0 && ${#BATCH_KARGS[@]} -eq 0 ]] && return 0
+    info "Applying the queued changes in a single rpm-ostree transaction"
+    [[ ${#BATCH_REMOVE[@]}  -gt 0 ]] && echo "    remove from base: ${BATCH_REMOVE[*]}"
+    [[ ${#BATCH_INSTALL[@]} -gt 0 ]] && echo "    layer:            ${BATCH_INSTALL[*]}"
+    local applied=1 p
+    local -a args=()
+    if [[ ${#BATCH_REMOVE[@]} -gt 0 ]]; then
+        for p in "${BATCH_INSTALL[@]}"; do is_installed "$p" || args+=(--install "$p"); done
+        sudo rpm-ostree override remove "${BATCH_REMOVE[@]}" "${args[@]}" || applied=0
+    elif [[ ${#BATCH_INSTALL[@]} -gt 0 ]]; then
+        sudo rpm-ostree install --idempotent --allow-inactive "${BATCH_INSTALL[@]}" || applied=0
+    fi
+    if [[ $applied -eq 1 ]]; then
+        ok "Packages layered (active after reboot)"
+    else
+        fail "Layered packages (run Codecs, Video drivers and Desktop from the menu to retry)"
+    fi
+    if [[ ${#BATCH_KARGS[@]} -gt 0 ]]; then
+        sudo rpm-ostree kargs "${BATCH_KARGS[@]}" && ok "Kernel arguments set"
+    fi
+    BATCH_INSTALL=(); BATCH_REMOVE=(); BATCH_KARGS=()
+    REBOOT_NEEDED=1
+}
+
 # Layer packages and try to make them usable without a reboot.
 # --apply-live is refused when the pending deployment changes the base image
 # (e.g. after rpm-ostree upgrade); then the packages are layered normally.
@@ -404,6 +461,11 @@ pkg_replace() {
     if [[ $ATOMIC -eq 1 ]]; then
         if [[ ${#present[@]} -eq 0 ]]; then
             pkg_install "${new[@]}"; return
+        fi
+        if [[ $ATOMIC_BATCH -eq 1 ]]; then
+            queue_add BATCH_REMOVE "${present[@]}"
+            for p in "${new[@]}"; do is_installed "$p" || queue_add BATCH_INSTALL "$p"; done
+            REBOOT_NEEDED=1; return 0
         fi
         for p in "${new[@]}"; do is_installed "$p" || args+=(--install "$p"); done
         if sudo rpm-ostree override remove "${present[@]}" "${args[@]}"; then
@@ -556,7 +618,7 @@ fedora_codecs_atomic() {
     else
         pkg_install "${extra[@]}" || return 1
     fi
-    ok "Codecs layered (active after reboot)"
+    ok "Codecs layered ($(layered))"
 }
 
 fedora_codecs_dnf() {
@@ -658,13 +720,16 @@ fedora_driver_nvidia() {
             confirm "Continue anyway?" n || return 0
         fi
         pkg_install "$pkg" "$cuda" libva-nvidia-driver || { fail "NVIDIA layering failed"; return 1; }
+        local -a kargs=(--append-if-missing=rd.driver.blacklist=nouveau
+                        --append-if-missing=modprobe.blacklist=nouveau
+                        --append-if-missing=nvidia-drm.modeset=1)
         info "Blacklisting nouveau (kernel arguments)"
-        sudo rpm-ostree kargs \
-            --append-if-missing=rd.driver.blacklist=nouveau \
-            --append-if-missing=modprobe.blacklist=nouveau \
-            --append-if-missing=nvidia-drm.modeset=1 \
-            && ok "Kernel arguments set"
-        ok "NVIDIA driver layered (active after reboot)"
+        if [[ $ATOMIC_BATCH -eq 1 ]]; then
+            queue_add BATCH_KARGS "${kargs[@]}"
+        else
+            sudo rpm-ostree kargs "${kargs[@]}" && ok "Kernel arguments set"
+        fi
+        ok "NVIDIA driver layered ($(layered))"
     else
         fedora_nvidia_secureboot
         sudo dnf install -y "$pkg" "$cuda" libva-nvidia-driver \
@@ -1172,7 +1237,7 @@ install_gnome_tweaks() {
     info "Installing GNOME Tweaks"
     pkg_install gnome-tweaks >/dev/null || { fail "Could not install GNOME Tweaks"; return 1; }
     ok "GNOME Tweaks installed"
-    [[ $ATOMIC -eq 1 ]] && warn "GNOME Tweaks is layered: available after reboot."
+    [[ $ATOMIC -eq 1 ]] && warn "GNOME Tweaks is layered ($(layered))."
     return 0
 }
 
@@ -1218,7 +1283,9 @@ setup_dark_theme() {
     local theme=adw-gtk3-dark
     case $DISTRO in
         fedora)
-            if [[ $ATOMIC -eq 1 ]]; then
+            if [[ $ATOMIC -eq 1 && $ATOMIC_BATCH -eq 1 ]]; then
+                pkg_install adw-gtk3-theme
+            elif [[ $ATOMIC -eq 1 ]]; then
                 atomic_layer_live adw-gtk3-theme
                 [[ $? -eq 1 ]] && { fail "Could not install adw-gtk3-theme"; return 1; }
             else
@@ -1557,8 +1624,10 @@ setup_firewall() {
 run_all() {
     if [[ $DISTRO == fedora && $ATOMIC -eq 1 ]]; then
         # Repos first: RPM Fusion can only be applied live before an image
-        # upgrade is staged. The upgrade at the end keeps everything layered.
+        # upgrade is staged. Package changes are queued and applied in one
+        # transaction; the upgrade at the end keeps everything layered.
         setup_repos
+        ATOMIC_BATCH=1
         if rpmfusion_on; then
             setup_codecs  || fail "Codecs"
             setup_drivers || fail "Video drivers"
@@ -1566,6 +1635,8 @@ run_all() {
         setup_desktop
         setup_system
         setup_firewall
+        ATOMIC_BATCH=0
+        atomic_flush
         update_system || fail "System update"
     elif [[ $DISTRO == fedora ]]; then
         update_system || fail "System update"
@@ -1766,6 +1837,7 @@ check_system
 pending_deployment && REBOOT_NEEDED=1   # Atomic: a deployment already waits
 sudo_start
 ensure_tools
+gpu_scan
 if [[ ${1:-} == --all || ${1:-} == -a ]]; then
     AUTO=1; run_all
 else
